@@ -15,7 +15,7 @@
 #include "fastsound.h"
 
 #define RATE        44100
-#define PI          3.14159265358979
+#define TWO_PI      6.28318530717959
 
 static int failures;
 
@@ -33,9 +33,9 @@ static double phase;
 static void make_sine(int16_t* out, int n, double hz, double amp) {
     for (int i = 0; i < n; i++) {
         out[i] = (int16_t)(amp * sin(phase));
-        phase += 2 * PI * hz / RATE;
+        phase += TWO_PI * hz / RATE;
     }
-    phase = fmod(phase, 2 * PI);
+    phase = fmod(phase, TWO_PI);
 }
 
 // Play for seconds of output, the emulation running speed times as fast as
@@ -158,9 +158,9 @@ static void make_tune(int16_t* out, long start, int n) {
         int note = (int)((t / NOTE_SAMPLES) % TUNE_NOTES);
         double env = 1.0 - (double)(t % NOTE_SAMPLES) / NOTE_SAMPLES * 0.7;
         out[i] = (int16_t)(8000 * env * sin(phase));
-        phase += 2 * PI * tune[note] / RATE;
+        phase += TWO_PI * tune[note] / RATE;
     }
-    phase = fmod(phase, 2 * PI);
+    phase = fmod(phase, TWO_PI);
 }
 
 static bool write_wav(const char* path, const int16_t* s, int n) {
