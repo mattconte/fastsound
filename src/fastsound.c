@@ -1,15 +1,15 @@
 // fastsound: an emulator's sound, unthrottled, sped up with its pitch kept
 // (see fastsound.h)
 //
-// The samples go into a ring as they're made and the device is fed from it
+// The frames go into a ring as they're made and the device is fed from it
 // in real time with WSOLA. Each output hop is the tail of the last grain (a
-// Hann window of GRAIN samples) plus the head of the next, the windows
+// Hann window of GRAIN frames) plus the head of the next, the windows
 // summing to 1; the next grain's nominal start, pos, advances by the speed
 // times HOP, and the grain is taken within SEEK of it where it best
-// continues the last one (normalized cross-correlation over CMP samples), so
-// the waveform stays in phase. The speed is the sound buffered ahead of pos
-// over LAG: it settles where the emulation goes, the sound about LAG behind
-// the picture.
+// continues the last one (normalized cross-correlation over CMP frames, of
+// the channels' sum), so the waveform stays in phase. The speed is the sound
+// buffered ahead of pos over LAG: it settles where the emulation goes, the
+// sound about LAG behind the picture.
 #include "fastsound.h"
 
 #include <math.h>
@@ -21,7 +21,7 @@
 #endif
 
 enum {
-    RING = 1 << 20,             // samples (23 s at 44.1 kHz)
+    RING = 1 << 20,             // frames (23 s at 44.1 kHz)
     GRAIN = 2 * FASTSOUND_HOP,
     HOP = FASTSOUND_HOP,
     SEEK = 512,
@@ -30,16 +30,18 @@ enum {
 #define LAG 0.12                // seconds
 
 static struct {
-    int16_t ring[RING];
-    long long end;              // samples written, ever
+    int16_t ring[RING * 2];     // (mono uses the first half)
+    int channels;
+    long long end;              // frames written, ever
     double pos;
     long long last_grain;       // where the last grain started, or -1
-    float tail[HOP];            // its second half, windowed
+    float tail[HOP * 2];        // its second half, windowed
     float hann[GRAIN];
     bool starved;               // waiting for LAG to build up
-} fast;
+} fast = {.channels = 1};
 
-void fastsound_reset(void) {
+void fastsound_reset(int channels) {
+    fast.channels = channels == 2 ? 2 : 1;
     fast.end = 0;
     fast.pos = 0;
     fast.last_grain = -1;
@@ -53,8 +55,12 @@ void fastsound_reset(void) {
 }
 
 void fastsound_add(const int16_t* samples, int n) {
+    int ch = fast.channels;
     for (int i = 0; i < n; i++) {
-        fast.ring[(fast.end + i) & (RING - 1)] = samples[i];
+        long long at = (fast.end + i) & (RING - 1);
+        for (int c = 0; c < ch; c++) {
+            fast.ring[at * ch + c] = samples[i * ch + c];
+        }
     }
     fast.end += n;
     // (the speed keeps it from getting this far behind)
@@ -65,11 +71,16 @@ void fastsound_add(const int16_t* samples, int n) {
     }
 }
 
-static float ring_at(long long i) {
-    return fast.ring[i & (RING - 1)];
+static float ring_at(long long i, int c) {
+    return fast.ring[(i & (RING - 1)) * fast.channels + c];
 }
 
-// The sample near pos where a grain best continues the last one
+// The channels summed, to match grains on
+static float ring_sum(long long i) {
+    return fast.channels == 2 ? ring_at(i, 0) + ring_at(i, 1) : ring_at(i, 0);
+}
+
+// The frame near pos where a grain best continues the last one
 static long long best_grain(void) {
     static float want[CMP], got[2 * SEEK + CMP];
     long long from = (long long)fast.pos - SEEK;
@@ -78,12 +89,12 @@ static long long best_grain(void) {
         return (long long)fast.pos;
     }
     for (int i = 0; i < CMP; i++) {
-        want[i] = ring_at(fast.last_grain + HOP + i);
+        want[i] = ring_sum(fast.last_grain + HOP + i);
     }
     for (int i = 0; i < 2 * SEEK + CMP; i++) {
-        got[i] = ring_at(from + i);
+        got[i] = ring_sum(from + i);
     }
-    // coarsely (every other start, every fourth sample), then around the
+    // coarsely (every other start, every fourth frame), then around the
     // best of those
     for (int pass = 0; pass < 2; pass++) {
         int lo = pass ? best - 2 : 0, hi = pass ? best + 2 : 2 * SEEK;
@@ -108,10 +119,11 @@ static long long best_grain(void) {
 }
 
 void fastsound_hop(int16_t* out, int rate) {
+    int ch = fast.channels;
     double ahead = (double)fast.end - fast.pos, lag = LAG * rate;
     // stalled (or not started): fade out and wait for LAG to build up
     if (ahead < SEEK + GRAIN || (fast.starved && ahead < lag)) {
-        for (int i = 0; i < HOP; i++) {
+        for (int i = 0; i < HOP * ch; i++) {
             out[i] = (int16_t)fast.tail[i];
         }
         memset(fast.tail, 0, sizeof(fast.tail));
@@ -122,9 +134,11 @@ void fastsound_hop(int16_t* out, int rate) {
     fast.starved = false;
     long long q = best_grain();
     for (int i = 0; i < HOP; i++) {
-        float v = fast.tail[i] + fast.hann[i] * ring_at(q + i);
-        out[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
-        fast.tail[i] = fast.hann[HOP + i] * ring_at(q + HOP + i);
+        for (int c = 0; c < ch; c++) {
+            float v = fast.tail[i * ch + c] + fast.hann[i] * ring_at(q + i, c);
+            out[i * ch + c] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            fast.tail[i * ch + c] = fast.hann[HOP + i] * ring_at(q + HOP + i, c);
+        }
     }
     fast.last_grain = q;
     fast.pos += ahead / lag * HOP;

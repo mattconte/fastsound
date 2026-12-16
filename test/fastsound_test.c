@@ -1,5 +1,6 @@
 // Checks for fastsound, run headless: sound made faster than real time, as
-// by an unthrottled emulator, played back sped up with its pitch kept.
+// by an unthrottled emulator, played back sped up with its pitch kept, mono
+// and stereo.
 //
 //   fastsound_test                    run the checks
 //   fastsound_test --write <prefix>   also write <prefix>.wav (a tune at
@@ -101,7 +102,7 @@ static int largest_step(const int16_t* s, int n) {
 
 static void test_silent_at_first(void) {
     int16_t out[FASTSOUND_HOP];
-    fastsound_reset();
+    fastsound_reset(1);
     fastsound_hop(out, RATE);
     check(peak(out, FASTSOUND_HOP) == 0, "silent with no sound added");
 }
@@ -109,7 +110,7 @@ static void test_silent_at_first(void) {
 static void test_speed(double speed) {
     static int16_t out[8 * RATE];
     char what[96];
-    fastsound_reset();
+    fastsound_reset(1);
     phase = 0;
     int n = run(440, speed, 6, out);
     // the last 3 seconds, past the start (silent until 0.12 s is buffered)
@@ -126,10 +127,54 @@ static void test_speed(double speed) {
     check(step < 800, what);
 }
 
+// Stereo: 440 Hz on the left, 660 Hz at half the level on the right, each
+// kept apart, in tune and at its level
+static void test_stereo(double speed) {
+    static int16_t made[64 * FASTSOUND_HOP * 2], out[6 * RATE * 2];
+    static int16_t left[3 * RATE], right[3 * RATE];
+    double phase_l = 0, phase_r = 0, owed = 0;
+    char what[128];
+    int hops = 6 * RATE / FASTSOUND_HOP;
+    fastsound_reset(2);
+    for (int h = 0; h < hops; h++) {
+        owed += speed * FASTSOUND_HOP;
+        int n = (int)owed;
+        owed -= n;
+        for (int i = 0; i < n; i++) {
+            made[i * 2] = (int16_t)(10000 * sin(phase_l));
+            made[i * 2 + 1] = (int16_t)(5000 * sin(phase_r));
+            phase_l = fmod(phase_l + TWO_PI * 440 / RATE, TWO_PI);
+            phase_r = fmod(phase_r + TWO_PI * 660 / RATE, TWO_PI);
+        }
+        fastsound_add(made, n);
+        fastsound_hop(out + h * FASTSOUND_HOP * 2, RATE);
+    }
+    // the last 3 seconds
+    const int16_t* tail = out + (hops * FASTSOUND_HOP - 3 * RATE) * 2;
+    for (int i = 0; i < 3 * RATE; i++) {
+        left[i] = tail[i * 2];
+        right[i] = tail[i * 2 + 1];
+    }
+    double hz_l = frequency(left, 3 * RATE), hz_r = frequency(right, 3 * RATE);
+    snprintf(what, sizeof(what), "stereo %gx: pitch kept (440/660 Hz, got %.1f/%.1f)",
+             speed, hz_l, hz_r);
+    check(fabs(hz_l - 440) < 440 * 0.01 && fabs(hz_r - 660) < 660 * 0.01, what);
+    double level_l = rms(left, 3 * RATE) / (10000 / sqrt(2.0));
+    double level_r = rms(right, 3 * RATE) / (5000 / sqrt(2.0));
+    snprintf(what, sizeof(what), "stereo %gx: levels kept (%.2f/%.2f of the input's)",
+             speed, level_l, level_r);
+    check(level_l > 0.9 && level_l < 1.1 && level_r > 0.9 && level_r < 1.1, what);
+    // a 660 Hz sine at 5000 steps at most 5000 * 2 pi 660 / 44100 = 470
+    int step_l = largest_step(left, 3 * RATE), step_r = largest_step(right, 3 * RATE);
+    snprintf(what, sizeof(what), "stereo %gx: no clicks (largest steps %d/%d)",
+             speed, step_l, step_r);
+    check(step_l < 800 && step_r < 600, what);
+}
+
 static void test_stall(void) {
     static int16_t out[4 * RATE];
     int16_t hop[FASTSOUND_HOP];
-    fastsound_reset();
+    fastsound_reset(1);
     phase = 0;
     run(440, 4, 2, out);
     // the emulation stops (paused, or too slow): what's buffered plays out
@@ -186,7 +231,7 @@ static bool write_tune(const char* prefix) {
     static int16_t made[3 * FASTSOUND_HOP + 1];
     phase = 0;
     make_tune(out, 0, each);
-    fastsound_reset();
+    fastsound_reset(1);
     phase = 0;
     long t = 0;
     for (int h = 0; h * FASTSOUND_HOP < each; h++) {
@@ -218,6 +263,9 @@ int main(int argc, char** argv) {
     test_speed(1);
     test_speed(2.5);
     test_speed(10);
+    test_stereo(1);
+    test_stereo(2.5);
+    test_stereo(10);
     test_stall();
     if (prefix && !write_tune(prefix)) {
         check(false, "write the WAV");
